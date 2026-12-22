@@ -1,0 +1,501 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Challenge Race</title>
+<style>
+  body{font-family:system-ui,sans-serif;background:#14101f;color:#f4f0ff;max-width:520px;margin:auto;padding:16px}
+  .card{background:#221b35;border-radius:14px;padding:14px;margin:12px 0}
+  input,select,button{font:inherit;padding:10px;border-radius:8px;border:0;margin:4px 0;width:100%;box-sizing:border-box;min-height:44px}
+  button{background:#ffb703;color:#14101f;font-weight:700;cursor:pointer}
+  button.alt{background:#4b3f72;color:#fff}
+  img,video{max-width:100%;max-height:70vh;border-radius:10px}
+  .hide{display:none}
+  @media (min-width:900px){
+    body{max-width:960px}
+    #game:not(.hide){display:grid;grid-template-columns:1fr 1fr;gap:0 16px;align-items:start}
+    #info,#leave{grid-column:1/-1}
+  }
+</style>
+</head>
+<body>
+<h1>🏁 Challenge Race</h1>
+
+<div id="home" class="card">
+  <input id="name" maxlength="20" placeholder="Your name">
+  <select id="theme"></select>
+  <select id="place"></select>
+  <button id="create">Create room</button>
+  <hr>
+  <input id="code" maxlength="6" placeholder="Room code">
+  <button id="join" class="alt">Join room</button>
+</div>
+
+<div id="game" class="hide">
+  <div id="info" class="card"></div>
+  <div id="board" class="card"></div>
+  <div id="mine" class="card"></div>
+  <div id="reviews"></div>
+  <button id="leave" class="alt">Back to home</button>
+</div>
+
+<script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2"></script>
+<script>
+const SUPABASE_URL = "https://YOUR-PROJECT.supabase.co";   // CHANGE
+const SUPABASE_KEY = "sb_publishable_YOUR_KEY";            // CHANGE (publishable key only)
+const db = supabase.createClient(SUPABASE_URL, SUPABASE_KEY);
+const $ = id => document.getElementById(id);
+let me, room, mineSig = "", busy = false;
+
+const store = {
+  get(){ try { return localStorage.getItem("room"); } catch { return null; } },
+  set(v){ try { v ? localStorage.setItem("room", v) : localStorage.removeItem("room"); } catch {} }
+};
+
+function el(tag, text, parent){
+  const e = document.createElement(tag);
+  if (text) e.textContent = text;
+  if (parent) parent.appendChild(e);
+  return e;
+}
+
+async function rpc(fn, args){
+  const { data, error } = await db.rpc(fn, args);
+  if (error) { alert(error.message); return null; }
+  refresh();
+  return data ?? true;
+}
+
+async function init(){
+  let { data } = await db.auth.getSession();
+  if (!data.session) {
+    const res = await db.auth.signInAnonymously();
+    if (res.error) return alert(res.error.message);
+    data = res.data;
+  }
+  me = data.session.user.id;
+  const t = await db.from("templates").select("theme");
+  const s = await db.from("spots").select("place");
+  if (t.error || s.error) return alert((t.error || s.error).message);
+  [...new Set(t.data.map(x => x.theme))].forEach(v => el("option", v, $("theme")));
+  [...new Set(s.data.map(x => x.place))].forEach(v => el("option", v, $("place")));
+  room = store.get();
+  refresh();
+  setInterval(refresh, 3000);
+}
+
+function enter(id){ if (id) { room = id; store.set(id); refresh(); } }
+
+$("create").onclick = async () => {
+  const name = $("name").value.trim();
+  if (!name) return alert("Enter your name");
+  enter(await rpc("create_room", { p_name:name, p_theme:$("theme").value, p_place:$("place").value }));
+};
+$("join").onclick = async () => {
+  const name = $("name").value.trim();
+  if (!name) return alert("Enter your name");
+  enter(await rpc("join_room", { p_code:$("code").value, p_name:name }));
+};
+$("leave").onclick = () => { store.set(null); location.reload(); };
+
+async function refresh(){
+  $("home").classList.toggle("hide", !!room);
+  $("game").classList.toggle("hide", !room);
+  if (!room || busy) return;
+  busy = true;
+  try {
+    const [r, p, t, v] = await Promise.all([
+      db.from("rooms").select("*").eq("id", room).maybeSingle(),
+      db.from("players").select("*").eq("room_id", room).order("joined_at"),
+      db.from("turns").select("*").eq("room_id", room).in("status", ["open","pending"]),
+      db.from("votes").select("turn_id").eq("voter", me)
+    ]);
+    if (r.error || p.error || t.error || v.error) return;
+    if (!r.data) { room = null; store.set(null); return; }
+    await draw(r.data, p.data, t.data, v.data.map(x => x.turn_id));
+  } finally { busy = false; }
+}
+
+async function draw(r, players, turns, voted){
+  const host = r.host === me;
+  const nameOf = id => players.find(p => p.user_id === id)?.name ?? "Player";
+
+  $("info").replaceChildren();
+  el("h3", `Room code: ${r.code}`, $("info"));
+  el("p", `Theme: ${r.theme} | Place: ${r.place}`, $("info"));
+  if (r.status === "finished") el("h2", `🏆 ${nameOf(r.winner)} wins!`, $("info"));
+  if (r.status === "lobby") {
+    el("p", `${players.length}/9 players joined`, $("info"));
+    if (host) el("button", "Start game", $("info")).onclick = () => rpc("start_game", { r:room });
+    else el("p", "Waiting for the host to start…", $("info"));
+  }
+
+  $("board").replaceChildren();
+  el("h3", "Scores (first to 7)", $("board"));
+  players.forEach(p => {
+    el("p", `${p.name}: ${p.score}/7`, $("board"));
+    if (host && p.user_id !== me && r.status !== "finished") {
+      const b = el("button", `Remove ${p.name}`, $("board"));
+      b.className = "alt";
+      b.onclick = () => confirm(`Remove ${p.name}?`) && rpc("remove_player", { r:room, u:p.user_id });
+    }
+  });
+
+  // My challenge (redrawn only when it changes, so a chosen file is not lost)
+  const mine = turns.find(x => x.user_id === me);
+  const sig = r.status + (mine ? mine.id + mine.status + mine.note : "");
+  if (sig !== mineSig) {
+    mineSig = sig;
+    const box = $("mine");
+    box.replaceChildren();
+    box.classList.toggle("hide", r.status !== "playing" || !mine);
+    if (r.status === "playing" && mine) {
+      el("h3", "Your challenge", box);
+      el("p", mine.challenge, box);
+      if (mine.note) el("p", `❌ Rejected: ${mine.note}`, box);
+      if (mine.status === "pending") el("p", "⏳ Waiting for everyone to approve…", box);
+      else {
+        const file = el("input", "", box);
+        file.type = "file";
+        file.accept = "image/*,video/*";
+        const send = el("button", "Upload proof", box);
+        send.onclick = () => upload(mine, file.files[0], send);
+        const skip = el("button", "Skip (no point, new challenge)", box);
+        skip.className = "alt";
+        skip.onclick = () => rpc("skip_turn", { p_turn:mine.id });
+      }
+    }
+  }
+
+  // Other players' proofs waiting for my approval
+  const list = r.status === "playing"
+    ? turns.filter(x => x.status === "pending" && x.user_id !== me && !voted.includes(x.id))
+    : [];
+  const keys = list.map(x => x.proof_path);
+  [...$("reviews").children].forEach(c => { if (!keys.includes(c.dataset.key)) c.remove(); });
+  for (const x of list) {
+    if ([...$("reviews").children].some(c => c.dataset.key === x.proof_path)) continue;
+    const { data, error } = await db.storage.from("proofs").createSignedUrl(x.proof_path, 3600);
+    if (error) continue;
+    const card = el("div", "", $("reviews"));
+    card.className = "card";
+    card.dataset.key = x.proof_path;
+    el("h3", `Approve ${nameOf(x.user_id)}?`, card);
+    el("p", x.challenge, card);
+    const isVideo = x.proof_path.includes("/video-");
+    const media = el(isVideo ? "video" : "img", "", card);
+    media.src = data.signedUrl;
+    if (isVideo) { media.controls = true; media.playsInline = true; }
+    const vote = (ok, note) => rpc("vote", { p_turn:x.id, p_path:x.proof_path, p_ok:ok, p_note:note });
+    el("button", "✅ Approve", card).onclick = () => vote(true, "");
+    const no = el("button", "❌ Reject", card);
+    no.className = "alt";
+    no.onclick = () => {
+      const why = prompt("Why are you rejecting it?");
+      if (why !== null) vote(false, why || "Try again");
+    };
+  }
+}
+
+async function upload(turn, file, btn){
+  if (!file) return alert("Choose a photo or video first");
+  if (file.size > 20 * 1024 * 1024) return alert("File must be under 20 MB");
+  btn.disabled = true;
+  btn.textContent = "Uploading…";
+  const kind = file.type.startsWith("video") ? "video" : "image";
+  const ext = file.name.split(".").pop().replace(/[^a-z0-9]/gi, "");
+  const path = `${room}/${me}/${kind}-${Date.now()}.${ext}`;
+  const { error } = await db.storage.from("proofs").upload(path, file);
+  if (error || !(await rpc("submit_proof", { p_turn:turn.id, p_path:path }))) {
+    if (error) alert(error.message);
+    btn.disabled = false;
+    btn.textContent = "Upload proof";
+  }
+}
+
+init();
+</script>
+</body>
+</html><!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Challenge Race</title>
+<style>
+  body{font-family:system-ui,sans-serif;background:#14101f;color:#f4f0ff;max-width:520px;margin:auto;padding:16px}
+  .card{background:#221b35;border-radius:14px;padding:14px;margin:12px 0}
+  input,select,button,textarea{font:inherit;padding:10px;border-radius:8px;border:0;margin:4px 0;width:100%;box-sizing:border-box;min-height:44px}
+  button{background:#ffb703;color:#14101f;font-weight:700;cursor:pointer}
+  button.alt{background:#4b3f72;color:#fff}
+  img,video{max-width:100%;max-height:70vh;border-radius:10px}
+  .clock{font-size:1.4rem;font-weight:700;color:#ffb703}
+  .hide{display:none}
+  @media (min-width:900px){
+    body{max-width:960px}
+    #game:not(.hide){display:grid;grid-template-columns:1fr 1fr;gap:0 16px;align-items:start}
+    #info,#reel,#leave{grid-column:1/-1}
+  }
+</style>
+</head>
+<body>
+<h1>🏁 Challenge Race</h1>
+
+<div id="home" class="card">
+  <input id="name" maxlength="20" placeholder="Your name">
+  <select id="theme"></select>
+  <select id="place"></select>
+  <button id="create">Create room</button>
+  <hr>
+  <input id="code" maxlength="6" placeholder="Room code">
+  <button id="join" class="alt">Join room</button>
+</div>
+
+<div id="game" class="hide">
+  <div id="info" class="card"></div>
+  <div id="board" class="card"></div>
+  <div id="mine" class="card hide"></div>
+  <div id="reviews"></div>
+  <div id="reel"></div>
+  <button id="leave" class="alt">Back to home</button>
+</div>
+
+<script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2"></script>
+<script>
+const SUPABASE_URL = "https://YOUR-PROJECT.supabase.co";   // CHANGE
+const SUPABASE_KEY = "sb_publishable_YOUR_KEY";            // CHANGE (publishable key only)
+const db = supabase.createClient(SUPABASE_URL, SUPABASE_KEY);
+const $ = id => document.getElementById(id);
+let me, room, mineSig = "", busy = false, deadline = 0, reelDone = false;
+
+const store = {
+  get(){ try { return localStorage.getItem("room"); } catch { return null; } },
+  set(v){ try { v ? localStorage.setItem("room", v) : localStorage.removeItem("room"); } catch {} }
+};
+
+function el(tag, text, parent){
+  const e = document.createElement(tag);
+  if (text) e.textContent = text;
+  if (parent) parent.appendChild(e);
+  return e;
+}
+
+async function rpc(fn, args){
+  const { data, error } = await db.rpc(fn, args);
+  if (error) { alert(error.message); return null; }
+  refresh();
+  return data ?? true;
+}
+
+async function init(){
+  let { data } = await db.auth.getSession();
+  if (!data.session) {
+    const res = await db.auth.signInAnonymously();
+    if (res.error) return alert(res.error.message);
+    data = res.data;
+  }
+  me = data.session.user.id;
+  const t = await db.from("templates").select("theme");
+  const s = await db.from("spots").select("place");
+  if (t.error || s.error) return alert((t.error || s.error).message);
+  [...new Set(t.data.map(x => x.theme))].forEach(v => el("option", v, $("theme")));
+  [...new Set(s.data.map(x => x.place))].forEach(v => el("option", v, $("place")));
+  room = store.get();
+  refresh();
+  setInterval(refresh, 3000);
+  setInterval(tick, 1000);
+}
+
+function tick(){
+  const c = $("clock");
+  if (!c) return;
+  const left = Math.max(0, Math.ceil((deadline - Date.now()) / 1000));
+  c.textContent = left
+    ? `⏱️ ${Math.floor(left / 60)}:${String(left % 60).padStart(2, "0")} for a speed star`
+    : "⏱️ Speed star missed. You can still finish!";
+}
+
+function enter(id){ if (id) { room = id; store.set(id); refresh(); } }
+
+$("create").onclick = async () => {
+  const name = $("name").value.trim();
+  if (!name) return alert("Enter your name");
+  enter(await rpc("create_room", { p_name:name, p_theme:$("theme").value, p_place:$("place").value }));
+};
+$("join").onclick = async () => {
+  const name = $("name").value.trim();
+  if (!name) return alert("Enter your name");
+  enter(await rpc("join_room", { p_code:$("code").value, p_name:name }));
+};
+$("leave").onclick = () => { store.set(null); location.reload(); };
+
+async function refresh(){
+  $("home").classList.toggle("hide", !!room);
+  $("game").classList.toggle("hide", !room);
+  if (!room || busy) return;
+  busy = true;
+  try {
+    const [r, p, t, v] = await Promise.all([
+      db.from("rooms").select("*").eq("id", room).maybeSingle(),
+      db.from("players").select("*").eq("room_id", room).order("joined_at"),
+      db.from("turns").select("*").eq("room_id", room).order("created_at"),
+      db.from("votes").select("turn_id").eq("voter", me)
+    ]);
+    if (r.error || p.error || t.error || v.error) return;
+    if (!r.data) { room = null; store.set(null); return; }
+    await draw(r.data, p.data, t.data, v.data.map(x => x.turn_id));
+  } finally { busy = false; }
+}
+
+async function showProof(path, parent){
+  const { data, error } = await db.storage.from("proofs").createSignedUrl(path, 3600);
+  if (error) return false;
+  const isVideo = path.includes("/video-");
+  const media = el(isVideo ? "video" : "img", "", parent);
+  media.src = data.signedUrl;
+  if (isVideo) { media.controls = true; media.playsInline = true; }
+  return true;
+}
+
+async function draw(r, players, turns, voted){
+  const host = r.host === me;
+  const nameOf = id => players.find(p => p.user_id === id)?.name ?? "Player";
+  const approved = turns.filter(x => x.status === "approved");
+  const stars = id => approved.filter(x => x.user_id === id && x.fast).length;
+
+  $("info").replaceChildren();
+  el("h3", `Room code: ${r.code}`, $("info"));
+  el("p", `Theme: ${r.theme} | Place: ${r.place}`, $("info"));
+  if (r.status === "finished") el("h2", `🏆 ${nameOf(r.winner)} wins!`, $("info"));
+  if (r.status === "lobby") {
+    el("p", `${players.length}/9 players joined`, $("info"));
+    if (host) el("button", "Start game", $("info")).onclick = () => rpc("start_game", { r:room });
+    else el("p", "Waiting for the host to start…", $("info"));
+  }
+
+  $("board").replaceChildren();
+  el("h3", "Scores (first to 7)", $("board"));
+  players.forEach(p => {
+    el("p", `${p.name}: ${p.score}/7  ⚡${stars(p.user_id)}`, $("board"));
+    if (host && p.user_id !== me && r.status !== "finished") {
+      const b = el("button", `Remove ${p.name}`, $("board"));
+      b.className = "alt";
+      b.onclick = () => confirm(`Remove ${p.name}?`) && rpc("remove_player", { r:room, u:p.user_id });
+    }
+  });
+
+  // My challenge (redrawn only when it changes, so a chosen file is not lost)
+  const mine = turns.find(x => x.user_id === me && ["open","pending","boss"].includes(x.status));
+  const sig = r.status + (mine ? mine.id + mine.status + mine.rejects : "");
+  if (sig !== mineSig) {
+    mineSig = sig;
+    const box = $("mine");
+    box.replaceChildren();
+    box.classList.toggle("hide", r.status !== "playing" || !mine);
+    if (r.status === "playing" && mine) {
+      el("h3", mine.boss ? "👑 Boss challenge" : "Your challenge", box);
+      el("p", mine.challenge, box);
+      if (mine.note) el("p", `❌ Rejected: ${mine.note}`, box);
+      if (mine.status === "pending") el("p", "⏳ Waiting for everyone to approve…", box);
+      if (mine.status === "open") {
+        deadline = new Date(mine.created_at).getTime() + 180000;
+        const c = el("p", "", box);
+        c.id = "clock";
+        c.className = "clock";
+        tick();
+        const file = el("input", "", box);
+        file.type = "file";
+        file.accept = "image/*,video/*";
+        const send = el("button", "Upload proof", box);
+        send.onclick = () => upload(mine, file.files[0], send);
+        const skip = el("button", "Pass (no point, new challenge)", box);
+        skip.className = "alt";
+        skip.onclick = () => rpc("skip_turn", { p_turn:mine.id });
+      }
+    }
+  }
+
+  // Things I need to do for others: write a Boss challenge or approve a proof
+  const list = r.status !== "playing" ? [] : turns.filter(x => x.user_id !== me &&
+    (x.status === "boss" || (x.status === "pending" && !voted.includes(x.id))));
+  const keyOf = x => x.status === "boss" ? x.id : x.proof_path;
+  const keys = list.map(keyOf);
+  [...$("reviews").children].forEach(c => { if (!keys.includes(c.dataset.key)) c.remove(); });
+  for (const x of list) {
+    if ([...$("reviews").children].some(c => c.dataset.key === keyOf(x))) continue;
+    const card = el("div", "", $("reviews"));
+    card.className = "card";
+    card.dataset.key = keyOf(x);
+    if (x.status === "boss") {
+      el("h3", `👑 Write ${nameOf(x.user_id)}'s Boss challenge`, card);
+      el("p", "Keep it safe, kind and possible to do here.", card);
+      const text = el("textarea", "", card);
+      text.maxLength = 200;
+      el("button", "Send challenge", card).onclick = () =>
+        rpc("write_boss", { p_turn:x.id, p_text:text.value });
+      continue;
+    }
+    el("h3", `Approve ${nameOf(x.user_id)}?`, card);
+    el("p", x.challenge, card);
+    if (!(await showProof(x.proof_path, card))) { card.remove(); continue; }
+    const vote = (ok, note) => rpc("vote", { p_turn:x.id, p_path:x.proof_path, p_ok:ok, p_note:note });
+    el("button", "✅ Approve", card).onclick = () => vote(true, "");
+    const no = el("button", "❌ Reject", card);
+    no.className = "alt";
+    no.onclick = () => {
+      const why = prompt("Why are you rejecting it?");
+      if (why !== null) vote(false, why || "Try again");
+    };
+  }
+
+  if (r.status === "finished" && !reelDone) {
+    reelDone = true;
+    await highlightReel(r, players, turns, approved, nameOf, stars);
+  }
+}
+
+async function highlightReel(r, players, turns, approved, nameOf, stars){
+  const reel = $("reel");
+  const awards = el("div", "", reel);
+  awards.className = "card";
+  el("h2", "🎬 Highlight reel", awards);
+  el("p", `🏆 Champion: ${nameOf(r.winner)}`, awards);
+  const award = (title, score) => {
+    const best = Math.max(...players.map(p => score(p.user_id)));
+    if (best > 0) el("p", `${title}: ` +
+      players.filter(p => score(p.user_id) === best).map(p => p.name).join(", "), awards);
+  };
+  award("⚡ Speedster", stars);
+  award("💪 Never Gave Up", id =>
+    turns.filter(x => x.user_id === id).reduce((sum, x) => sum + x.rejects, 0));
+
+  for (const x of approved) {
+    const card = el("div", "", reel);
+    card.className = "card";
+    el("h3", `${x.boss ? "👑 " : ""}${nameOf(x.user_id)}`, card);
+    el("p", x.challenge, card);
+    await showProof(x.proof_path, card);
+  }
+}
+
+async function upload(turn, file, btn){
+  if (!file) return alert("Choose a photo or video first");
+  if (file.size > 20 * 1024 * 1024) return alert("File must be under 20 MB");
+  btn.disabled = true;
+  btn.textContent = "Uploading…";
+  const kind = file.type.startsWith("video") ? "video" : "image";
+  const ext = file.name.split(".").pop().replace(/[^a-z0-9]/gi, "");
+  const path = `${room}/${me}/${kind}-${Date.now()}.${ext}`;
+  const { error } = await db.storage.from("proofs").upload(path, file);
+  if (error || !(await rpc("submit_proof", { p_turn:turn.id, p_path:path }))) {
+    if (error) alert(error.message);
+    btn.disabled = false;
+    btn.textContent = "Upload proof";
+  }
+}
+
+init();
+</script>
+</body>
+</html>
